@@ -1,7 +1,7 @@
 import { db } from './db';
 import { uid } from './util';
 
-// Images live in SQLite on the device that added them and in Google Drive.
+// Images live in SQLite on the device that added them and in the sync repository.
 // Other devices download an image the first time it is shown and keep it cached.
 
 const urls = new Map<string, string>();
@@ -76,7 +76,7 @@ export async function cacheSize(): Promise<{ count: number; bytes: number; notUp
   );
   return { count: r.c, bytes: r.b, notUploaded: r.n };
 }
-/** Remove local copies of images that are safely stored in Drive. */
+/** Remove local copies of images that are safely stored in the sync repository. */
 export async function clearUploadedCache() {
   await db.query('DELETE FROM blobs WHERE uploaded=1');
   urls.forEach((u) => URL.revokeObjectURL(u));

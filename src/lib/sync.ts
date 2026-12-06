@@ -1,6 +1,7 @@
 import * as encoding from 'lib0/encoding';
 import * as decoding from 'lib0/decoding';
 import * as Y from 'yjs';
+import { gunzipSync, gzipSync } from 'fflate';
 import { useSyncExternalStore } from 'react';
 import { db } from './db';
 import { allDocIds, applyRemote, flush, mergedUpdate, onLocalChangesSaved } from './store';
@@ -8,21 +9,40 @@ import { markUploaded, onBlobAdded, pendingUploads, setRemoteBlobFetcher } from 
 import { debounce, uid } from './util';
 
 /*
- * Sync through the hidden "app data" folder of the user's Google Drive.
- *  - Each device uploads its own batches of Yjs updates:   u_<device>_<time>.bin
- *  - Any device can fold everything it has seen into a snapshot: s_<time>_<device>.bin
+ * Sync through a private GitHub repository that only the owner can see.
+ *  - Each device uploads its own batches of Yjs updates:   sync/u_<device>_<time>_<rand>.bin
+ *  - Any device can fold everything it has seen into a snapshot: sync/s_<time>_<device>.bin
  *    and then delete the batch files that the snapshot covers.
- *  - Images are stored as img_<id>.
+ *  - Images are stored as images/<id>.
  * Yjs updates are idempotent and commutative, so applying files twice or in any order is safe,
  * and edits made offline on different devices merge instead of overwriting each other.
+ * Sync files are gzip-compressed because every write becomes part of the repository's history.
  */
 
-const SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
-const API = 'https://www.googleapis.com/drive/v3';
-const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
+const API = 'https://api.github.com';
+const COMPACT_AFTER = 200; // batch files before they are folded into one snapshot
 
-export const getClientId = () => localStorage.getItem('gClientId') || (import.meta.env.VITE_GOOGLE_CLIENT_ID as string) || '';
-export const setClientId = (v: string) => localStorage.setItem('gClientId', v.trim());
+/** Suggested data repository: "<owner>/my-notion-data" when the app is served from <owner>.github.io. */
+export function defaultRepo() {
+  const h = location.hostname;
+  return h.endsWith('.github.io') ? `${h.split('.')[0]}/my-notion-data` : '';
+}
+export const getRepo = () => localStorage.getItem('ghRepo') || '';
+const getToken = () => localStorage.getItem('ghToken') || '';
+export const isConnected = () => !!(getRepo() && getToken());
+
+/** Link that opens GitHub's token form with the name, expiry and permission filled in. */
+export function tokenUrl() {
+  const owner = (getRepo() || defaultRepo()).split('/')[0];
+  const p = new URLSearchParams({
+    name: 'Commonplace sync ' + new Date().toISOString().slice(0, 10),
+    description: 'Lets the Commonplace app read and write notes in the private data repository.',
+    expires_in: '366',
+    contents: 'write',
+  });
+  if (owner) p.set('target_name', owner);
+  return 'https://github.com/settings/personal-access-tokens/new?' + p.toString();
+}
 
 export function deviceId() {
   let d = localStorage.getItem('deviceId');
@@ -35,7 +55,7 @@ export function deviceId() {
 
 /* ---------------------------------------------------------------- state */
 
-export type SyncPhase = 'off' | 'signed-out' | 'idle' | 'syncing' | 'offline' | 'needs-auth' | 'error';
+export type SyncPhase = 'off' | 'idle' | 'syncing' | 'offline' | 'needs-auth' | 'error';
 interface SyncState { phase: SyncPhase; lastSync: number; message: string }
 let st: SyncState = { phase: 'off', lastSync: Number(localStorage.getItem('lastSync') || 0), message: '' };
 const ls = new Set<() => void>();
@@ -52,113 +72,101 @@ export const useSyncState = () =>
     () => st,
   );
 
-/* ----------------------------------------------------------------- auth */
-
-let token: { value: string; exp: number } | null = null;
-/** The current Google access token, if still valid (re-read from storage so other tabs' sign-ins count). */
-function validToken() {
-  if (!token || token.exp < Date.now()) {
-    try {
-      const t = JSON.parse(localStorage.getItem('gToken') || 'null');
-      token = t && t.exp > Date.now() + 60_000 ? t : null;
-    } catch {
-      token = null;
-    }
-  }
-  return token;
-}
-let gisLoaded: Promise<void> | null = null;
-function loadGis() {
-  return (gisLoaded ??= new Promise((resolve, reject) => {
-    const s = document.createElement('script');
-    s.src = 'https://accounts.google.com/gsi/client';
-    s.onload = () => resolve();
-    s.onerror = () => {
-      gisLoaded = null;
-      reject(new Error('Could not reach Google sign-in. Check the internet connection.'));
-    };
-    document.head.appendChild(s);
-  }));
-}
-
-/** Must be called from a click (the browser blocks the Google popup otherwise). */
-export async function connectDrive(): Promise<void> {
-  const clientId = getClientId();
-  if (!clientId) throw new Error('Add your Google OAuth client ID first (see the setup guide).');
-  await loadGis();
-  await new Promise<void>((resolve, reject) => {
-    const client = (window as any).google.accounts.oauth2.initTokenClient({
-      client_id: clientId,
-      scope: SCOPE,
-      prompt: localStorage.getItem('gConnected') ? '' : 'consent',
-      callback: (resp: any) => {
-        if (resp.error) return reject(new Error(resp.error_description || resp.error));
-        token = { value: resp.access_token, exp: Date.now() + (resp.expires_in - 60) * 1000 };
-        localStorage.setItem('gToken', JSON.stringify(token));
-        localStorage.setItem('gConnected', '1');
-        resolve();
-      },
-      error_callback: (e: any) => reject(new Error(e?.message || 'Google sign-in was closed.')),
-    });
-    client.requestAccessToken();
-  });
-  set({ phase: 'idle', message: '' });
-  syncNow();
-}
-export function disconnectDrive() {
-  if (token && (window as any).google?.accounts?.oauth2) (window as any).google.accounts.oauth2.revoke(token.value, () => {});
-  token = null;
-  localStorage.removeItem('gToken');
-  localStorage.removeItem('gConnected');
-  set({ phase: 'signed-out' });
-}
-export const isConnected = () => !!localStorage.getItem('gConnected');
-
-/* ------------------------------------------------------------ drive api */
+/* ------------------------------------------------------------ github api */
 
 class AuthError extends Error {}
-async function api(url: string, init: RequestInit = {}): Promise<Response> {
-  const t = validToken();
-  if (!t) throw new AuthError('Google session expired');
-  const res = await fetch(url, { ...init, headers: { ...(init.headers || {}), Authorization: 'Bearer ' + t.value } });
-  if (res.status === 401) {
-    token = null;
-    localStorage.removeItem('gToken');
-    throw new AuthError('Google session expired');
+
+async function gh(path: string, init: RequestInit = {}, repo = getRepo(), token = getToken()): Promise<Response> {
+  const res = await fetch(`${API}/repos/${repo}${path}`, {
+    ...init,
+    cache: 'no-store',
+    headers: {
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+      Authorization: 'Bearer ' + token,
+      ...((init.headers as Record<string, string>) || {}),
+    },
+  });
+  if (res.status === 401) throw new AuthError('GitHub did not accept the access token. It may have expired: create a new one and connect again.');
+  if (res.status === 403 || res.status === 429) {
+    const reset = Number(res.headers.get('x-ratelimit-reset') || 0) * 1000;
+    if (res.headers.get('x-ratelimit-remaining') === '0' || res.status === 429) {
+      throw new Error(`GitHub asked the app to slow down. Sync resumes ${reset ? 'after ' + new Date(reset).toLocaleTimeString() : 'shortly'}.`);
+    }
+    throw new AuthError('The access token cannot write to this repository. Give it "Contents: Read and write" on the data repository.');
   }
-  if (!res.ok && res.status !== 404) throw new Error(`Google Drive error ${res.status}`);
+  if (!res.ok && res.status !== 404 && res.status !== 409 && res.status !== 422) throw new Error(`GitHub error ${res.status}`);
   return res;
 }
-interface DFile { id: string; name: string }
-async function listFiles(prefix?: string): Promise<DFile[]> {
-  const out: DFile[] = [];
-  let pageToken = '';
-  do {
-    const q = prefix ? `&q=${encodeURIComponent(`name contains '${prefix}'`)}` : '';
-    const r = await api(`${API}/files?spaces=appDataFolder&pageSize=1000&fields=nextPageToken,files(id,name)${q}${pageToken ? '&pageToken=' + pageToken : ''}`);
-    const j = await r.json();
-    out.push(...(j.files ?? []));
-    pageToken = j.nextPageToken ?? '';
-  } while (pageToken);
-  return out;
+
+function toBase64(data: Uint8Array) {
+  let s = '';
+  for (let i = 0; i < data.length; i += 0x8000) s += String.fromCharCode(...data.subarray(i, i + 0x8000));
+  return btoa(s);
 }
-async function upload(name: string, data: Uint8Array, mime = 'application/octet-stream') {
-  const boundary = 'b' + uid(12);
-  const meta = JSON.stringify({ name, parents: ['appDataFolder'], mimeType: mime });
-  const body = new Blob([
-    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n--${boundary}\r\nContent-Type: ${mime}\r\n\r\n`,
-    data as BlobPart,
-    `\r\n--${boundary}--`,
-  ]);
-  await api(`${UPLOAD}/files?uploadType=multipart&fields=id`, { method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body });
+const pack = (d: Uint8Array) => gzipSync(d, { level: 6 });
+const unpack = (d: Uint8Array) => (d[0] === 0x1f && d[1] === 0x8b ? gunzipSync(d) : d);
+
+interface RFile { name: string; path: string; sha: string }
+async function listFiles(): Promise<RFile[]> {
+  const r = await gh('/contents/sync');
+  if (r.status === 404) return [];
+  const j = await r.json();
+  return Array.isArray(j) ? j.filter((f: any) => f.type === 'file').map((f: any) => ({ name: f.name, path: f.path, sha: f.sha })) : [];
 }
-async function downloadFile(id: string): Promise<Uint8Array | null> {
-  const r = await api(`${API}/files/${id}?alt=media`);
+async function upload(path: string, data: Uint8Array) {
+  for (let attempt = 0; ; attempt++) {
+    const r = await gh('/contents/' + path, {
+      method: 'PUT',
+      body: JSON.stringify({ message: 'sync ' + path.split('/').pop(), content: toBase64(data) }),
+    });
+    if (r.ok) return;
+    // 409/422: another device committed at the same moment. Wait and try again.
+    if (attempt >= 4) throw new Error(`GitHub error ${r.status} while saving`);
+    await new Promise((res) => setTimeout(res, 800 * (attempt + 1) + Math.random() * 600));
+  }
+}
+async function download(path: string): Promise<Uint8Array | null> {
+  const r = await gh('/contents/' + path, { headers: { Accept: 'application/vnd.github.raw' } });
   if (r.status === 404) return null;
   return new Uint8Array(await r.arrayBuffer());
 }
-async function deleteFile(id: string) {
-  await api(`${API}/files/${id}`, { method: 'DELETE' });
+async function deleteFile(f: RFile) {
+  await gh('/contents/' + f.path, { method: 'DELETE', body: JSON.stringify({ message: 'compact ' + f.name, sha: f.sha }) });
+}
+
+/* --------------------------------------------------- connect/disconnect */
+
+/** Checks the repository is private and the token can write to it, then saves both. */
+export async function connectGitHub(repoInput: string, tokenInput: string): Promise<void> {
+  const repo = repoInput
+    .trim()
+    .replace(/^https?:\/\/github\.com\//, '')
+    .replace(/\.git$/, '')
+    .replace(/\/$/, '');
+  const token = tokenInput.trim();
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error('Enter the repository as owner/name, for example visweshparam01/my-notion-data.');
+  if (!token) throw new Error('Paste the access token from GitHub.');
+  if (!navigator.onLine) throw new Error('Connect to the internet first.');
+  let r: Response;
+  try {
+    r = await gh('', {}, repo, token);
+  } catch (e) {
+    if (e instanceof AuthError) throw new Error('GitHub did not accept this token. Check you copied all of it, and that it has access to ' + repo + '.');
+    throw e;
+  }
+  if (r.status === 404) throw new Error(`GitHub can’t find ${repo} with this token. Check the name, and that the token was given access to this repository.`);
+  const info = await r.json();
+  if (!info.private) throw new Error(`${repo} is public, so anyone could read your notes. Use a private repository.`);
+  if (info.permissions && !info.permissions.push) throw new Error('This token can only read the repository. Give it "Contents: Read and write".');
+  localStorage.setItem('ghRepo', repo);
+  localStorage.setItem('ghToken', token);
+  set({ phase: 'idle', message: '' });
+  await syncNow();
+}
+export function disconnectGitHub() {
+  localStorage.removeItem('ghToken');
+  set({ phase: 'off', message: '' });
 }
 
 /* --------------------------------------------------------- file formats */
@@ -176,7 +184,7 @@ export function encodeBatch(items: { docId: string; data: Uint8Array }[], covere
   return encoding.toUint8Array(e);
 }
 function decodeBatch(buf: Uint8Array) {
-  const d = decoding.createDecoder(buf);
+  const d = decoding.createDecoder(unpack(buf));
   decoding.readVarUint(d);
   const nc = decoding.readVarUint(d);
   const covered: string[] = [];
@@ -210,16 +218,12 @@ let running = false;
 let again = false;
 
 export async function syncNow(): Promise<void> {
-  if (!getClientId() || !isConnected()) {
-    set({ phase: getClientId() ? 'signed-out' : 'off' });
+  if (!isConnected()) {
+    set({ phase: 'off' });
     return;
   }
   if (!navigator.onLine) {
     set({ phase: 'offline' });
-    return;
-  }
-  if (!validToken()) {
-    set({ phase: 'needs-auth', message: 'Reconnect Google Drive to keep syncing.' });
     return;
   }
   if (running) {
@@ -237,13 +241,13 @@ export async function syncNow(): Promise<void> {
     localStorage.setItem('lastSync', String(now));
     set({ phase: 'idle', lastSync: now, message: '' });
   } catch (e: any) {
-    if (e instanceof AuthError) set({ phase: 'needs-auth', message: 'Reconnect Google Drive to keep syncing.' });
+    if (e instanceof AuthError) set({ phase: 'needs-auth', message: e.message });
     else set({ phase: navigator.onLine ? 'error' : 'offline', message: String(e?.message ?? e) });
   } finally {
     running = false;
     if (again) {
       again = false;
-      setTimeout(syncNow, 500);
+      setTimeout(syncNow, 1500);
     }
   }
 }
@@ -255,7 +259,7 @@ async function push() {
   rows.forEach((r) => byDoc.set(r.doc_id, [...(byDoc.get(r.doc_id) ?? []), r.data]));
   const items = [...byDoc].map(([docId, us]) => ({ docId, data: Y.mergeUpdates(us) }));
   const name = `u_${deviceId()}_${Date.now()}_${uid(4)}.bin`;
-  await upload(name, encodeBatch(items));
+  await upload('sync/' + name, pack(encodeBatch(items)));
   await db.batch([
     { sql: 'DELETE FROM outbox WHERE id<=?', params: [rows[rows.length - 1].id] },
     { sql: 'INSERT OR IGNORE INTO sync_applied(name) VALUES(?)', params: [name] },
@@ -271,7 +275,7 @@ async function pull() {
   const covered = new Set<string>();
   for (const s of snaps) {
     if (applied.has(s.name)) continue;
-    const buf = await downloadFile(s.id);
+    const buf = await download(s.path);
     if (!buf) continue;
     (await applyBatchFile(buf)).forEach((c) => covered.add(c));
     await db.query('INSERT OR IGNORE INTO sync_applied(name) VALUES(?)', [s.name]);
@@ -285,7 +289,7 @@ async function pull() {
   }
   for (const u of ups) {
     if (applied.has(u.name)) continue;
-    const buf = await downloadFile(u.id);
+    const buf = await download(u.path);
     if (!buf) continue; // deleted by a compaction; its content arrives in the next snapshot
     await applyBatchFile(buf);
     await db.query('INSERT OR IGNORE INTO sync_applied(name) VALUES(?)', [u.name]);
@@ -297,33 +301,39 @@ async function pull() {
   const stale = [...applied].filter((n) => !present.has(n));
   if (stale.length > 200) await db.batch(stale.map((n) => ({ sql: 'DELETE FROM sync_applied WHERE name=?', params: [n] })));
   // Compact when many small batch files have piled up.
-  if (ups.length > 40) await compact(files, applied);
+  if (ups.length > COMPACT_AFTER) await compact(files, applied);
 }
 
-async function compact(files: DFile[], applied: Set<string>) {
+async function compact(files: RFile[], applied: Set<string>) {
   const covered = files.filter((f) => f.name.startsWith('u_') && applied.has(f.name));
   const oldSnaps = files.filter((f) => f.name.startsWith('s_'));
   const name = `s_${Date.now()}_${deviceId()}.bin`;
-  await upload(name, await encodeAllDocs(covered.map((f) => f.name)));
+  await upload('sync/' + name, pack(await encodeAllDocs(covered.map((f) => f.name))));
   await db.query('INSERT OR IGNORE INTO sync_applied(name) VALUES(?)', [name]);
-  for (const f of [...covered, ...oldSnaps]) await deleteFile(f.id).catch(() => {});
+  for (const f of [...covered, ...oldSnaps]) await deleteFile(f).catch(() => {});
 }
 
 async function uploadImages() {
   for (const b of await pendingUploads()) {
-    await upload(`img_${b.id}`, b.data, b.mime || 'application/octet-stream');
+    await upload('images/' + b.id, b.data);
     await markUploaded(b.id);
   }
 }
 
+function sniffMime(d: Uint8Array) {
+  if (d[0] === 0x89 && d[1] === 0x50) return 'image/png';
+  if (d[0] === 0xff && d[1] === 0xd8) return 'image/jpeg';
+  if (d[0] === 0x47 && d[1] === 0x49) return 'image/gif';
+  if (d[8] === 0x57 && d[9] === 0x45 && d[10] === 0x42 && d[11] === 0x50) return 'image/webp';
+  if (d[0] === 0x3c) return 'image/svg+xml';
+  return 'application/octet-stream';
+}
+
 setRemoteBlobFetcher(async (id) => {
-  if (!validToken() || !navigator.onLine) return null;
+  if (!isConnected() || !navigator.onLine) return null;
   try {
-    const [f] = await listFiles(`img_${id}`);
-    if (!f) return null;
-    const r = await api(`${API}/files/${f.id}?alt=media`);
-    if (!r.ok) return null;
-    return { data: new Uint8Array(await r.arrayBuffer()), mime: r.headers.get('content-type') || 'image/png' };
+    const data = await download('images/' + id);
+    return data ? { data, mime: sniffMime(data) } : null;
   } catch {
     return null;
   }
@@ -332,13 +342,17 @@ setRemoteBlobFetcher(async (id) => {
 /* -------------------------------------------------------------- startup */
 
 export function initSync() {
-  set({ phase: !getClientId() ? 'off' : !isConnected() ? 'signed-out' : validToken() ? 'idle' : 'needs-auth' });
-  const soon = debounce(syncNow, 4000);
+  set({ phase: isConnected() ? 'idle' : 'off' });
+  // Each upload is a commit, so wait for a pause in typing (the minute timer covers long sessions).
+  const soon = debounce(syncNow, 15_000);
   onLocalChangesSaved(soon);
   onBlobAdded(soon);
   window.addEventListener('online', () => syncNow());
   window.addEventListener('offline', () => set({ phase: 'offline' }));
-  document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && syncNow());
+  document.addEventListener('visibilitychange', () => {
+    // Push right away when the app is put in the background (e.g. switching apps on the phone).
+    if (document.visibilityState === 'hidden' || document.visibilityState === 'visible') syncNow();
+  });
   setInterval(() => document.visibilityState === 'visible' && syncNow(), 60_000);
   syncNow();
 }

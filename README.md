@@ -8,7 +8,7 @@ An offline-first workspace and second brain. It has:
 - `[[links]]` with backlinks, plus an Obsidian-style graph
 - global search, and voice capture with on-device Whisper
 
-It installs on Android and desktop Chrome and syncs through your own Google Drive.
+It installs on Android and desktop Chrome and syncs through a private GitHub repository of your own.
 
 To publish it and connect your devices, follow **[SETUP.md](SETUP.md)**.
 
@@ -30,6 +30,6 @@ All parts are free and open source:
 - **Tiptap** (ProseMirror) for the editor, with **lowlight** for code highlighting.
 - **SQLite** (the official WASM build) on each device, stored in the browser's private file system (OPFS). It holds document history, full-text search (FTS5), links, tasks and the image cache.
 - **Yjs** CRDTs for every page and for the workspace, so edits made offline on several devices merge.
-- **Google Drive appDataFolder** as the sync relay. Each device uploads batches of Yjs updates, which are later folded into snapshots.
+- A **private GitHub repository** as the sync relay, reached through the GitHub REST API with a fine-grained access token. Each device uploads gzipped batches of Yjs updates, which are later folded into snapshots.
 - **d3-force** for the graph, **@dnd-kit** for board and calendar drag-and-drop, and **marked** and **fflate** for Markdown import/export and backups.
 - **Transformers.js** running **Whisper** (tiny.en or base.en) in a Web Worker for speech-to-text.

@@ -327,7 +327,7 @@ li[data-type='taskItem']:hover > .due-chip, .due-chip:focus-visible, .due-chip.h
 .image-block img { max-width: 100%; border-radius: 8px; display: block; }
 .image-block[data-state='loading'] { min-height: 120px; background: var(--side); border-radius: 8px; }
 .image-block[data-state='offline'] { padding: 26px; border: 1px dashed var(--rule-strong); border-radius: 8px; color: var(--faint); font: 13px var(--ui); text-align: center; }
-.image-block[data-state='offline']::after { content: 'This image is in Google Drive. Go online and connect sync to see it.'; }
+.image-block[data-state='offline']::after { content: 'This image is in your sync repository. Go online and connect sync to see it.'; }
 .ProseMirror-selectednode.image-block img { outline: 3px solid var(--cyan); }
 
 .selection-bar { position: fixed; z-index: 50; display: flex; gap: 2px; padding: 4px; background: var(--ink); color: var(--paper); border-radius: 9px; box-shadow: var(--shadow); }

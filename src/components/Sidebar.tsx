@@ -110,11 +110,10 @@ function SyncDot() {
   const s = useSyncState();
   const text: Record<string, string> = {
     off: 'Sync not set up',
-    'signed-out': 'Google Drive not connected',
     idle: s.lastSync ? 'Synced ' + new Date(s.lastSync).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Synced',
     syncing: 'Syncing…',
     offline: 'Offline — changes are saved on this device',
-    'needs-auth': 'Sync paused — reconnect Google Drive',
+    'needs-auth': 'Sync paused — reconnect in Settings',
     error: 'Sync problem: ' + s.message,
   };
   return (

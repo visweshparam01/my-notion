@@ -13,7 +13,7 @@ import { SettingsView, TemplatesView, TrashView } from './components/OtherViews'
 import { SearchPalette } from './components/SearchPalette';
 import { QuickCapture } from './components/Voice';
 import { Icon, MenuButton, Modal, PageIcon, Toasts, toast } from './components/ui';
-import { getClientId } from './lib/sync';
+import { isConnected } from './lib/sync';
 
 export function App() {
   useStoreVersion();
@@ -160,7 +160,7 @@ function Home() {
         </div>
         <p className="muted small">
           Already use this on another device?{' '}
-          <a href="#/settings">{getClientId() ? 'Connect Google Drive' : 'Set up sync'}</a> to bring your notes here.
+          <a href="#/settings">{isConnected() ? 'Sync settings' : 'Set up sync'}</a> to bring your notes here.
         </p>
       </div>
     );

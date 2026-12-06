@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { getPage, purgePage, restorePage, trashedRoots, useStoreVersion, persistent } from '../lib/store';
 import { openPage } from '../lib/router';
 import { BUILTIN_TEMPLATES, createFromBuiltin, createFromUserTemplate, userTemplates } from '../lib/templates';
-import { connectDrive, disconnectDrive, getClientId, isConnected, setClientId, syncNow, useSyncState } from '../lib/sync';
+import { connectGitHub, defaultRepo, disconnectGitHub, getRepo, isConnected, syncNow, tokenUrl, useSyncState } from '../lib/sync';
 import { cacheSize, clearUploadedCache } from '../lib/blobs';
 import { createBackup, exportAllMarkdown, importMarkdown, restoreBackup } from '../lib/backup';
 import { VOICE_MODELS, setVoiceModel, voiceModel } from '../lib/voice';
@@ -115,7 +115,8 @@ export function TemplatesView() {
 
 export function SettingsView() {
   const sync = useSyncState();
-  const [clientId, setCid] = useState(getClientId());
+  const [repo, setRepo] = useState(getRepo() || defaultRepo());
+  const [token, setToken] = useState('');
   const [theme, setTheme] = useState<Theme>(getTheme());
   const [model, setModel] = useState(voiceModel());
   const [cache, setCache] = useState<{ count: number; bytes: number; notUploaded: number } | null>(null);
@@ -145,22 +146,40 @@ export function SettingsView() {
       </header>
 
       <section className="settings-block">
-        <h2>Sync with Google Drive</h2>
+        <h2>Sync with GitHub</h2>
         <p className="muted">
-          Your notes stay on this device and work offline. When connected, they are copied to a hidden app folder in your Google Drive and merged with your
-          other devices. Install the app on your phone and PC, connect both to the same Google account, and they stay in step.
+          Your notes stay on this device and work offline. When connected, they are copied to a private GitHub repository that only you can see, and
+          merged with your other devices. Connect your phone and PC to the same repository and they stay in step.
         </p>
         {!persistent && <p className="error-text">This browser cannot store data permanently here. Use Chrome or Edge, and make sure you are not in a private window.</p>}
-        <label>
-          <span>Google OAuth client ID</span>
-          <div className="field-row">
-            <input className="field" value={clientId} onChange={(e) => setCid(e.target.value)} placeholder="1234-abc.apps.googleusercontent.com" />
-            <button className="ghost-btn" onClick={() => (setClientId(clientId), toast('Client ID saved'))} disabled={clientId === getClientId()}>
-              Save
-            </button>
-          </div>
-          <small className="muted">One-time setup, explained in SETUP.md. The ID is not a secret.</small>
-        </label>
+        {!isConnected() || sync.phase === 'needs-auth' ? (
+          <>
+            <label>
+              <span>Private repository</span>
+              <input className="field" value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="your-username/my-notion-data" spellCheck={false} autoCapitalize="off" />
+            </label>
+            <label>
+              <span>Access token</span>
+              <input
+                className="field"
+                type="password"
+                value={token}
+                onChange={(e) => setToken(e.target.value)}
+                placeholder="github_pat_…"
+                autoComplete="off"
+                spellCheck={false}
+              />
+              <small className="muted">
+                <a href={tokenUrl()} target="_blank" rel="noreferrer">
+                  Create a token on GitHub
+                </a>{' '}
+                with access to this one repository and <b>Contents: Read and write</b>. It is kept only on this device. Steps are in SETUP.md.
+              </small>
+            </label>
+          </>
+        ) : (
+          <p className="muted small">Connected to {getRepo()}.</p>
+        )}
         <div className="sync-status">
           <span className={'status-pill ' + sync.phase}>{syncLabel(sync.phase)}</span>
           {sync.lastSync > 0 && <span className="muted small">Last synced {new Date(sync.lastSync).toLocaleString()}</span>}
@@ -168,15 +187,28 @@ export function SettingsView() {
         </div>
         <div className="button-row">
           {!isConnected() || sync.phase === 'needs-auth' ? (
-            <button className="primary-btn" disabled={!getClientId() || !!busy} onClick={() => run('connect', connectDrive, 'Google Drive connected')}>
-              {isConnected() ? 'Reconnect Google Drive' : 'Connect Google Drive'}
+            <button
+              className="primary-btn"
+              disabled={!repo.trim() || !token.trim() || !!busy}
+              onClick={() =>
+                run(
+                  'connect',
+                  async () => {
+                    await connectGitHub(repo, token);
+                    setToken('');
+                  },
+                  'GitHub sync connected',
+                )
+              }
+            >
+              {isConnected() ? 'Reconnect' : 'Connect'}
             </button>
           ) : (
             <>
               <button className="primary-btn" disabled={sync.phase === 'syncing'} onClick={() => syncNow()}>
                 Sync now
               </button>
-              <button className="ghost-btn" onClick={() => disconnectDrive()}>
+              <button className="ghost-btn" onClick={() => (disconnectGitHub(), setToken(''))}>
                 Disconnect
               </button>
             </>
@@ -257,14 +289,14 @@ export function SettingsView() {
         <h2>Storage on this device</h2>
         <p className="muted">
           {storage}
-          {cache ? `. Images: ${cache.count} (${(cache.bytes / 1e6).toFixed(1)} MB), ${cache.notUploaded} not yet in Drive.` : ''}
+          {cache ? `. Images: ${cache.count} (${(cache.bytes / 1e6).toFixed(1)} MB), ${cache.notUploaded} not yet synced.` : ''}
         </p>
         <button
           className="ghost-btn"
           disabled={!cache || cache.count === cache.notUploaded}
-          onClick={() => run('clear', clearUploadedCache, 'Freed space. Images download again from Drive when you open them.')}
+          onClick={() => run('clear', clearUploadedCache, 'Freed space. Images download again when you open them.')}
         >
-          Free space used by images already in Drive
+          Free space used by images already synced
         </button>
       </section>
 
@@ -277,11 +309,10 @@ function syncLabel(p: string) {
   return (
     {
       off: 'Not set up',
-      'signed-out': 'Not connected',
       idle: 'Connected',
       syncing: 'Syncing',
       offline: 'Offline',
-      'needs-auth': 'Paused, reconnect needed',
+      'needs-auth': 'Token expired or revoked',
       error: 'Problem',
     } as Record<string, string>
   )[p];
